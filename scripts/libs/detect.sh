@@ -354,6 +354,29 @@ has_npm_script() {
     node -e 'const s=require("./package.json").scripts||{};const v=s[process.argv[1]];process.exit(v&&v!==process.argv[2]?0:1)' "$1" "$NPM_PLACEHOLDER_TEST" 2>/dev/null
 }
 
+# A fresh checkout has no node_modules, so every npm script that needs a local
+# binary (tsc, prettier) fails with "not found" while the package is fine.
+# Python never has this problem because `uv run` builds its environment on
+# demand; this gives Node the same. Installs only when node_modules is absent
+# and a package-lock.json exists, with `npm ci` (the locked tree CI installs):
+# a stale lockfile is not a reason to reinstall, since npm ci deletes
+# node_modules first and would pull it out from under a concurrent run. CI's
+# setup action installs before any check, so this finds node_modules there and
+# does nothing. A failed install is remembered, so the lane's remaining
+# capabilities report the same FAIL without repeating a network install, and
+# its status is the adapter's, so the lane fails rather than the gate.
+_node_install_status=""
+node_install_deps() {
+  if [[ -n "$_node_install_status" ]]; then
+    return "$_node_install_status"
+  fi
+  [[ -d node_modules || ! -s package-lock.json ]] && return 0
+  echo "node_modules is missing; running npm ci"
+  _node_install_status=0
+  npm ci --no-audit --no-fund || _node_install_status=$?
+  return "$_node_install_status"
+}
+
 # Every check runs from the repository root against a root workspace manifest.
 # A package nested under apps/ or libs/ with no root manifest of its language is
 # therefore invisible: nothing lints it, tests it, or audits its dependencies,
@@ -458,7 +481,7 @@ judge_orphan_manifests() {
 # after this point is its private per-language implementation. Callers name a
 # capability; they do not know which command, manifest, or tool provides it.
 
-_capability_lint_node() { has_npm_script lint || return "$NO_RUNNER"; npm run lint; }
+_capability_lint_node() { has_npm_script lint || return "$NO_RUNNER"; node_install_deps || return $?; npm run lint; }
 # vendor/ holds third-party code kept verbatim, so no check judges it and no
 # fix rewrites it: a reformatted vendored tree turns the next re-vendor into a
 # diff to review. ruff and ty walk the tree and are told here; gofmt is handed
@@ -475,7 +498,7 @@ _capability_lint_kotlin() {
 }
 _capability_lint_cpp() { _clang_tidy_project --warnings-as-errors='*'; }
 
-_capability_format_check_node() { has_npm_script format:check || return "$NO_RUNNER"; npm run format:check; }
+_capability_format_check_node() { has_npm_script format:check || return "$NO_RUNNER"; node_install_deps || return $?; npm run format:check; }
 _capability_format_check_python() { uv_run ruff format --check --extend-exclude vendor .; }
 # stdin is closed explicitly: with no file to read, gofmt reads stdin instead.
 _capability_format_check_go() {
@@ -490,10 +513,10 @@ _capability_format_check_swift() { command -v swift >/dev/null 2>&1 || return "$
 _capability_format_check_kotlin() { gradle_has_task ktlintCheck || return "$NO_RUNNER"; ./gradlew ktlintCheck; }
 _capability_format_check_cpp() { _clang_format_sources --dry-run --Werror; }
 
-_capability_typecheck_node() { has_npm_script typecheck || return "$NO_RUNNER"; npm run typecheck; }
+_capability_typecheck_node() { has_npm_script typecheck || return "$NO_RUNNER"; node_install_deps || return $?; npm run typecheck; }
 _capability_typecheck_python() { uv_run ty check --exclude '**/vendor/' .; }
 
-_capability_test_node() { has_npm_script test || return "$NO_RUNNER"; npm run test; }
+_capability_test_node() { has_npm_script test || return "$NO_RUNNER"; node_install_deps || return $?; npm run test; }
 # The two runners that discover tests by walking the tree are the two that have
 # to be told about the tier, and they are told here rather than in each
 # repository's own config. media-encoder hand-wrote a pytest testpaths to keep
@@ -589,7 +612,7 @@ _capability_test_cpp() {
 # a tests/integration/ directory is not where any of the four looks. There is no runner for one of
 # them to be missing, so each reports not-applicable whether or not a tier
 # exists -- see the arm in _capability_is_not_applicable.
-_capability_integration_node() { has_npm_script test:integration || return "$NO_RUNNER"; npm run test:integration; }
+_capability_integration_node() { has_npm_script test:integration || return "$NO_RUNNER"; node_install_deps || return $?; npm run test:integration; }
 _capability_integration_python() {
   local status=0
   local -a dirs=()
@@ -626,7 +649,7 @@ _capability_integration_go() {
   return "$status"
 }
 
-_capability_build_node() { has_npm_script build || return "$NO_RUNNER"; npm run build; }
+_capability_build_node() { has_npm_script build || return "$NO_RUNNER"; node_install_deps || return $?; npm run build; }
 # The build discards its output: `go build ./...` writes an executable wherever
 # the pattern resolves to a single package, naming it after that package's own
 # directory, which for a lone main under this layout is `src` -- the directory
@@ -713,7 +736,7 @@ _capability_toolchain_cpp() {
   command -v ctest >/dev/null 2>&1 || return "$NO_RUNNER"
 }
 
-_capability_format_write_node() { has_npm_script format || return "$NO_RUNNER"; npm run format; }
+_capability_format_write_node() { has_npm_script format || return "$NO_RUNNER"; node_install_deps || return $?; npm run format; }
 _capability_format_write_python() { uv_run ruff format --extend-exclude vendor .; }
 _capability_format_write_go() {
   local files=()
@@ -826,7 +849,7 @@ for (const n of Object.keys(s)) if (n.startsWith("dev:")) console.log(n.slice(4)
 # could not fix on its own. ruff, eslint and clippy each exit non-zero for
 # those, and translating that away would mean telling a real tool error apart
 # from a leftover finding by exit code alone.
-_capability_lint_fix_node() { has_npm_script lint:fix || return "$NO_RUNNER"; npm run lint:fix; }
+_capability_lint_fix_node() { has_npm_script lint:fix || return "$NO_RUNNER"; node_install_deps || return $?; npm run lint:fix; }
 _capability_lint_fix_python() { uv_run ruff check --fix --extend-exclude vendor .; }
 # --allow-dirty and --allow-staged because cargo fix refuses an unclean tree,
 # and this command is only ever run on one: rewriting the working tree is what
@@ -1227,7 +1250,7 @@ _in_list() {
 }
 
 _language_capabilities_run() {
-  local dry_run="" selected="" cap lang function status
+  local dry_run="" selected="" cap lang function status start cap_start ran
   local unavailable=0
   local -a capabilities=() languages=()
 
@@ -1260,6 +1283,8 @@ _language_capabilities_run() {
   fi
 
   for cap in "${capabilities[@]}"; do
+    cap_start=$SECONDS
+    ran=""
     for lang in "${languages[@]}"; do
       if _capability_is_not_applicable "$cap" "$lang"; then
         result "$cap" not-applicable "$lang"
@@ -1285,10 +1310,15 @@ _language_capabilities_run() {
       # one capability that starts the unit's own program in the foreground, so
       # it is the one that keeps the stdin it was given.
       status=0
+      start=$SECONDS
       if [[ "$cap" == run ]]; then
         "$function" || status=$?
       else
         "$function" </dev/null || status=$?
+      fi
+      if [[ -n "${CHECK_TIMING_FILE:-}" && "$status" != "$NO_RUNNER" ]]; then
+        ran=1
+        { printf '%s/%s %ss\n' "$cap" "$lang" "$((SECONDS - start))" >> "$CHECK_TIMING_FILE"; } 2>/dev/null || true
       fi
       case "$status" in
         0) result "$cap" pass "$lang" ;;
@@ -1299,6 +1329,9 @@ _language_capabilities_run() {
         *) result "$cap" FAIL "$lang (exit $status)" ;;
       esac
     done
+    if [[ -n "$ran" ]]; then
+      { printf '%s %ss\n' "$cap" "$((SECONDS - cap_start))" >> "$CHECK_TIMING_FILE"; } 2>/dev/null || true
+    fi
   done
 
   # Said once, here, rather than decoded from the return value by each caller.
