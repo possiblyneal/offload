@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+# The Node lane installs its locked dependencies on demand, so a fresh checkout
+# does not fail with `tsc: not found` or `prettier: not found`. npm is a stub
+# that records each call in order, and the cases ask the public surface,
+# scripts/ci, what it did.
+#
+# Covered: node_modules missing beside a package-lock.json installs once with
+# `npm ci` before the first check; node_modules present installs nothing; no
+# lockfile installs nothing; a failed install is a FAIL on every Node row, is
+# attempted once, and leaves the gate running to its exit status; npm not
+# installed stays `unavailable` and installs nothing. Skips without node, which
+# has_npm_script reads package.json with.
+#
+# Not `set -e`: a failing assertion is recorded and the remaining cases still
+# run, so one break does not hide the rest.
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=libs/harness.sh
+source "$repo_root/scripts/tests/libs/harness.sh"
+
+echo "node-deps-test"
+
+if ! command -v node >/dev/null 2>&1; then
+  current="the Node lane's dependency install"
+  skip "node is not installed"
+  report
+  exit $?
+fi
+
+# A Node package with every script the gate runs, and an npm that logs each call
+# to $work/npm-calls. `npm ci` exits with $NPM_CI_STATUS and, when it succeeds,
+# creates node_modules, as the real one does.
+node_fixture() {
+  scratch_repo
+  current="$1"
+  printf '{"name":"n","version":"1.0.0","scripts":{"lint":"x","format:check":"x","typecheck":"x","test":"x","build":"x"}}\n' > "$work/package.json"
+  stub npm <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${NPM_CALLS:?}"
+if [[ "$1" == ci ]]; then
+  (( ${NPM_CI_STATUS:-0} == 0 )) && mkdir -p node_modules
+  exit "${NPM_CI_STATUS:-0}"
+fi
+STUB
+}
+
+ci_run() {
+  (cd "$work" && NPM_CALLS="$work/npm-calls" scripts/ci 2>&1 </dev/null)
+}
+
+node_fixture "missing node_modules with a lockfile installs, then checks run"
+printf '{"lockfileVersion":3}\n' > "$work/package-lock.json"
+out="$(ci_run)"
+status=$?
+calls="$(cat "$work/npm-calls" 2>/dev/null)"
+if (( status == 0 )) \
+  && [[ "$(head -n 1 <<<"$calls")" == "ci --no-audit --no-fund" ]] \
+  && [[ "$(grep -c '^ci' <<<"$calls")" == 1 ]] \
+  && [[ "$(grep -c '^run ' <<<"$calls")" == 5 ]] \
+  && grep -qE '^build +pass +node' <<<"$out"; then
+  pass
+else
+  fail "expected one npm ci before five script runs; status $status, calls: $calls"
+fi
+
+node_fixture "node_modules present installs nothing"
+printf '{"lockfileVersion":3}\n' > "$work/package-lock.json"
+mkdir "$work/node_modules"
+out="$(ci_run)"
+status=$?
+calls="$(cat "$work/npm-calls" 2>/dev/null)"
+if (( status == 0 )) && ! grep -q '^ci' <<<"$calls" && [[ "$(grep -c '^run ' <<<"$calls")" == 5 ]]; then
+  pass
+else
+  fail "an existing node_modules was reinstalled or the checks did not run; status $status, calls: $calls"
+fi
+
+node_fixture "no lockfile installs nothing"
+out="$(ci_run)"
+status=$?
+calls="$(cat "$work/npm-calls" 2>/dev/null)"
+if (( status == 0 )) && ! grep -q '^ci' <<<"$calls" && [[ "$(grep -c '^run ' <<<"$calls")" == 5 ]]; then
+  pass
+else
+  fail "a repository with no package-lock.json was installed or its checks did not run; status $status, calls: $calls"
+fi
+
+node_fixture "a failed install fails the Node lane once and the gate still reports"
+printf '{"lockfileVersion":3}\n' > "$work/package-lock.json"
+out="$(NPM_CI_STATUS=7 ci_run)"
+status=$?
+calls="$(cat "$work/npm-calls" 2>/dev/null)"
+if (( status != 0 )) \
+  && [[ "$(grep -c '^ci' <<<"$calls")" == 1 ]] \
+  && ! grep -q '^run ' <<<"$calls" \
+  && [[ "$(grep -cE '^(lint|format-check|typecheck|test|build) +FAIL +node \(exit 7\)' <<<"$out")" == 5 ]] \
+  && grep -qE ' exited [0-9]+: ' <<<"$out"; then
+  pass
+else
+  fail "a failed npm ci was not one FAIL per Node check with a single attempt; status $status, calls: $calls, out: $out"
+fi
+
+node_fixture "npm not installed stays unavailable and installs nothing"
+printf '{"lockfileVersion":3}\n' > "$work/package-lock.json"
+rm "$work/bin/npm"
+out="$(cd "$work" && PATH="$(minimal_path bash env git dirname basename find sort sed awk grep cat date mktemp rm tr head tail wc node)" scripts/ci 2>&1 </dev/null)"
+if grep -qE '^lint +unavailable +node' <<<"$out" && [[ ! -e "$work/npm-calls" && ! -d "$work/node_modules" ]]; then
+  pass
+else
+  fail "a missing npm was not reported unavailable: $out"
+fi
+
+report

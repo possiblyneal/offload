@@ -3,7 +3,7 @@
   "template": {
     "repository": "possiblyneal/template",
     "subtree": "apps/github-repository-template/src/base-repo",
-    "commit": "5804bb30864a2b353e4e543904870d0cf7162602"
+    "commit": "ca90a435642137388c59fc2be9ea3eecbd732ce6"
   },
   "destination": {
     "repository": "possiblyneal/offload",
